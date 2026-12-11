@@ -1,7 +1,8 @@
 import{initializeApp}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import{getAuth,signInWithEmailAndPassword,onAuthStateChanged,signOut,setPersistence,browserSessionPersistence,reauthenticateWithCredential,EmailAuthProvider,sendPasswordResetEmail,updatePassword}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import{getFirestore,collection,onSnapshot,doc,deleteDoc,writeBatch,serverTimestamp,query,orderBy,limit,getDoc,arrayUnion,arrayRemove}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import{getFirestore,collection,onSnapshot,doc,deleteDoc,writeBatch,serverTimestamp,query,orderBy,limit,getDoc,where,arrayUnion,arrayRemove}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import{initFinance}from"./finance.js";
+import{initAdmins}from"./admins.js";
 
 const cfg={apiKey:"AIzaSyDqtjhvtmAea9S9TKf94CIdd5BpbdpiZeA",authDomain:"moas-system.firebaseapp.com",projectId:"moas-system",appId:"1:302631045782:web:89769532d1cd1f4c0810b7"};
 
@@ -33,6 +34,9 @@ const F=[["lastName","Last Name"],["firstName","First Name"],["middleName","Midd
 /* Contact numbers must be 11 digits starting with 09 (example: 09171234567). Empty is allowed. */
 const PH=["contact","guardianContact"];
 const SEC={lastName:"Name",status:"Service",birthday:"Personal",contact:"Contact",guardian:"Parent or Guardian",schoolLevel:"School",dominic:"Awards · Leave the date blank if not received"};
+
+/* A group leader may update only these member fields (the Firestore rules enforce the same list). */
+const LEADER_EDIT=new Set(["firstName","middleName","lastName","status","birthday","gender","confirmation","contact","messenger","address","guardian","guardianContact","schoolLevel","schoolName"]);
 
 /* Ministry activities. Edit the type list or the reminder window here. */
 const ASTAT=["Scheduled","Done","Not Done"];
@@ -187,6 +191,9 @@ const brand=`${LOGO}<div class="brand"><h1>Ministry of Altar Servers</h1><p><spa
 let unsub,members=[],view="dash",pid=null,othOpen=false,bdFull="",bdCount=0,shown=0;
 let acts=[],actErr=false,notified=false;
 let hist=[];
+/* Who is signed in: "super" (everything) or "leader" (only the members of one group). Read from admins/{uid} at sign-in. */
+let me={role:"super",group:"",name:""};
+const isLeader=()=>me.role==="leader";
 let mLoaded=false,animNext=false,animUntil=0;
 function runAnim(root){
   const els=root.querySelectorAll(".nu[data-to]"),t0=performance.now(),DUR=1300;
@@ -370,7 +377,7 @@ ERR["auth/wrong-password"]=ERR["auth/user-not-found"]=ERR["auth/invalid-credenti
 
 function showLogin(){
   /* Wipe everything held in memory so nothing is left behind after sign-out. */
-  members=[];acts=[];hist=[];mLoaded=false;photoCache.clear();sheetCache.clear();FIN.reset();actErr=false;notified=false;pid=null;view="dash";bdFull="";
+  members=[];acts=[];hist=[];mLoaded=false;photoCache.clear();sheetCache.clear();FIN.reset();ADM.reset();me={role:"super",group:"",name:""};actErr=false;notified=false;pid=null;view="dash";bdFull="";
   $("#pr").innerHTML="";closeAll();
   const msg=ss.get("moas_msg")||"";ss.del("moas_msg");
   $("#app").innerHTML=`<div class="top"><div class="in">${brand}</div></div>
@@ -402,9 +409,27 @@ function showLogin(){
       b.disabled=false;b.textContent="Sign In"}};
 }
 
-function showApp(){
+function noAccess(fail,p){
+  const msg=fail?"We could not check your access. Check your internet connection, then sign out and try again.":!p?"This account is not on the admin list. Please ask the super admin to add you.":p.active===false?"This account has been disabled. Please contact the super admin.":"No group has been assigned to this account. Please contact the super admin.";
+  $("#app").innerHTML=`<div class="top"><div class="in">${brand}<button id="so" aria-label="Sign Out">${ic("out",18)}<span>Sign Out</span></button></div></div><main><div class="box" style="text-align:center;padding:1.6rem 1rem;max-width:480px;margin:1.5rem auto"><span class="ic r" style="margin:0 auto .6rem;width:44px;height:44px">${ic("lock",22)}</span><h3 style="justify-content:center">No Access</h3><p class="cps">${esc(msg)}</p>${fail?`<p class="cfh">Details: ${esc(fail)}</p>`:""}</div></main>`;
+  $("#so").onclick=()=>signOut(auth);
+}
+
+async function showApp(){
+  const uid=auth.currentUser&&auth.currentUser.uid;
+  $("#app").innerHTML=`<div class="top"><div class="in">${brand}</div></div><main><div class="box"><div class="skl" style="width:55%"></div><div class="skl"></div><div class="skl" style="width:80%"></div></div></main>`;
+  /* Find out what this account may do before showing anything. */
+  let p=null,fail="";
+  try{const s=await withTimeout(getDoc(doc(db,"admins",uid)),15000);p=s.exists()?s.data():null}
+  catch(x){fail=x.code||x.message||"error"}
+  if(!auth.currentUser||auth.currentUser.uid!==uid)return;
+  const leader=!!p&&p.role==="leader";
+  if(fail||!p||p.active===false||(leader&&!GROUPS.includes(String(p.group||""))))return noAccess(fail,p);
+  me={role:leader?"leader":"super",group:leader?String(p.group):"",name:String(p.name||"")};
+  const nav=leader?`<button data-v="members">${ic("users")}My Group</button>`
+    :`<button data-v="dash">${ic("dash")}Dashboard</button><button data-v="members">${ic("users")}Members</button><button data-v="acts">${ic("cal")}Activities</button><button data-v="fin">${ic("wallet")}Finance</button><button data-v="hist">${ic("clock")}History</button><button data-v="adm">${ic("shield")}Admins</button>`;
   $("#app").innerHTML=`<div class="top"><div class="in">${brand}<button id="cp" aria-label="Change Password" title="Change Password">${ic("key",18)}<span>Password</span></button><button id="so" aria-label="Sign Out">${ic("out",18)}<span>Sign Out</span></button></div></div>
-  <nav><button data-v="dash">${ic("dash")}Dashboard</button><button data-v="members">${ic("users")}Members</button><button data-v="acts">${ic("cal")}Activities</button><button data-v="fin">${ic("wallet")}Finance</button><button data-v="hist">${ic("clock")}History</button></nav>
+  <nav>${nav}</nav>
   <main id="v"></main>`;
   $("#so").onclick=()=>signOut(auth);
   $("#cp").onclick=openPw;
@@ -418,16 +443,22 @@ function showApp(){
     const ab=e.target.closest("[data-aid]");if(ab){openAct(ab.dataset.aid);return}
     const g=e.target.closest("[data-grp]");if(g){go("members");st.g=g.dataset.grp;draw();return}
     const b=e.target.closest("[data-id]");if(b)go("profile",b.dataset.id)};
-  const u1=onSnapshot(collection(db,"members"),s=>{
-    members=s.docs.map(d=>norm({id:d.id,...d.data()}));mLoaded=true;fill()
-  },
-    ()=>{$("#v").innerHTML='<p class="none">This account does not have access to the member records.</p>'});
+  const noMembers=()=>{$("#v").innerHTML='<p class="none">This account does not have access to the member records.</p>'};
+  const onMembers=s=>{members=s.docs.map(d=>norm({id:d.id,...d.data()}));mLoaded=true;fill()};
+  if(leader){
+    /* A group leader only ever loads their own group. The Firestore rules refuse anything else. */
+    const u1=onSnapshot(query(collection(db,"members"),where("group","==",me.group)),onMembers,noMembers);
+    unsub=()=>u1();
+    go("members");
+    return;
+  }
+  const u1=onSnapshot(collection(db,"members"),onMembers,noMembers);
   const u2=onSnapshot(collection(db,"activities"),s=>{actErr=false;acts=s.docs.map(d=>normA({id:d.id,...d.data()}));fill();notify()},
     ()=>{actErr=true;acts=[];fill()});
   /* History only redraws when you are looking at it, so the dashboard does not rebuild on every logged action. */
   const u3=onSnapshot(query(collection(db,"history"),orderBy("at","desc"),limit(300)),s=>{hist=s.docs.map(d=>({id:d.id,...d.data()}));if(view==="hist"||view==="profile")fill()},()=>{});
-  const u4=FIN.start();
-  unsub=()=>{u1();u2();u3();u4()};
+  const u4=FIN.start(),u5=ADM.start();
+  unsub=()=>{u1();u2();u3();u4();u5()};
   go("dash");
 }
 
@@ -567,6 +598,7 @@ function openPw(){
 }
 
 function go(v,id){
+  if(isLeader()&&v!=="members"&&v!=="profile"){v="members";id=null}
   animUntil=0;if(v==="dash")animNext=true;
   view=v;pid=id||null;Object.assign(st,{q:"",g:"",s:"",r:"",sort:"name"});Object.assign(sa,{q:"",f:"all"});Object.assign(pg,{m:1,a:1,h:1,p:1,f:1});
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.v===(v==="profile"?"members":v)));
@@ -574,6 +606,7 @@ function go(v,id){
   if(v==="acts")shellA();
   if(v==="hist")shellH();
   if(v==="fin")FIN.shell();
+  if(v==="adm")ADM.shell();
   if(v==="profile")history.pushState(null,"");
   fill();scrollTo(0,0);
   const vv=$("#v");vv.classList.remove("vin");void vv.offsetWidth;vv.classList.add("vin");
@@ -581,7 +614,7 @@ function go(v,id){
 }
 const fill=()=>{
   if(view==="dash"&&Date.now()<animUntil){clearTimeout(fill.t);fill.t=setTimeout(()=>{if(view==="dash")dash()},animUntil-Date.now()+50);return}
-  view==="dash"?dash():view==="profile"?prof():view==="acts"?drawActs():view==="hist"?drawHist():view==="fin"?FIN.draw():draw();
+  view==="dash"?dash():view==="profile"?prof():view==="acts"?drawActs():view==="hist"?drawHist():view==="fin"?FIN.draw():view==="adm"?ADM.draw():draw();
 };
 function dash(){
   if(!mLoaded){
@@ -700,17 +733,19 @@ function openBirthdays(){
 }
 
 function shell(){
-  $("#v").innerHTML=`<div class="ph2"><div class="ptl"><span class="eb">Member Directory</span><h2>Members</h2><p>Search, filter, and manage every member record.</p><span class="chip" id="cnt" style="margin-top:.45rem"></span> <button class="gh imp" id="imp" title="Import members from a CSV file (rarely needed)">${ic("impo",14)}Import from file</button> <button class="gh imp" id="rlm" title="Advance everyone's school level for the new school year">${ic("school",14)}School year rollover</button></div>
+  const L=isLeader();
+  $("#v").innerHTML=`<div class="ph2"><div class="ptl"><span class="eb">${L?"Group "+esc(me.group)+(GTIME[me.group]?" · "+GTIME[me.group]:""):"Member Directory"}</span><h2>${L?"My Group":"Members"}</h2><p>${L?"View and update the members of your group.":"Search, filter, and manage every member record."}</p><span class="chip" id="cnt" style="margin-top:.45rem"></span> <button class="gh imp" id="imp" title="Import members from a CSV file (rarely needed)">${ic("impo",14)}Import from file</button> <button class="gh imp" id="rlm" title="Advance everyone's school level for the new school year">${ic("school",14)}School year rollover</button></div>
   <div class="acts"><button id="ex" class="ib" aria-label="Export">${ic("expo",18)}<span>Export</span></button><button id="add" class="pri addb" aria-label="Add Member">${ic("plus",18)}<span>Add Member</span></button></div></div>
   <div class="tools"><div class="srch">${ic("search",18)}<input id="q" type="search" placeholder="Search by name"></div><button id="ft">${ic("filter",18)}Filters<em id="fb" hidden></em></button></div>
   <div class="fc" id="fc"></div><div id="list"></div><div id="pgm"></div>`;
+  if(L)["#imp","#rlm","#ex","#add"].forEach(x=>$(x)&&$(x).remove());
   $("#q").oninput=e=>{st.q=e.target.value;pg.m=1;draw()};
   $("#ft").onclick=openFilters;
   $("#fc").onclick=e=>{const b=e.target.closest("[data-x]");if(b){st[b.dataset.x]=b.dataset.x==="sort"?"name":"";pg.m=1;draw()}};
-  $("#ex").onclick=openExport;
-  $("#imp").onclick=()=>openImport();
-    $("#rlm").onclick=openRollover;
-  $("#add").onclick=()=>openForm(null);
+  if($("#ex"))$("#ex").onclick=openExport;
+  if($("#imp"))$("#imp").onclick=()=>openImport();
+  if($("#rlm"))$("#rlm").onclick=openRollover;
+  if($("#add"))$("#add").onclick=()=>openForm(null);
   $("#pgm").onclick=pgClick("m",draw);
   $("#list").onclick=e=>{const c=e.target.closest(".card");if(c)go("profile",c.dataset.id)};
 }
@@ -739,7 +774,7 @@ function draw(){
 function openFilters(){
   const grp=(t,k,arr,lb=x=>esc(x))=>`<div class="sh">${t}</div><div class="chs">${arr.map(v=>`<button type="button" class="ch" data-k="${k}" data-v="${esc(v)}" title="${esc(SD[v]||"")}">${lb(v)}</button>`).join("")}</div>`;
   $("#dlg").innerHTML=`<div class="fm"><div class="dh"><h2>Filters</h2></div><div class="bd">
-  ${grp("Status","s",STATUS,x=>esc(sl(x)))}${grp("Group","g",GROUPS,x=>"Group "+x)}${grp("Role","r",ROLES,x=>rbadge(x)+esc(x))}${grp("Sort By","sort",["name","bday"],x=>x==="name"?"Last Name":"Birthday")}</div>
+  ${grp("Status","s",STATUS,x=>esc(sl(x)))}${isLeader()?"":grp("Group","g",GROUPS,x=>"Group "+x)}${grp("Role","r",ROLES,x=>rbadge(x)+esc(x))}${grp("Sort By","sort",["name","bday"],x=>x==="name"?"Last Name":"Birthday")}</div>
   <div class="foot"><button type="button" class="lft" id="fclr">Clear All</button><button type="button" class="pri" id="fok"></button></div></div>`;
   const sync=()=>{document.querySelectorAll("#dlg .ch").forEach(c=>c.classList.toggle("on",st[c.dataset.k]===c.dataset.v));pg.m=1;draw()};
   $("#dlg .bd").onclick=e=>{const c=e.target.closest(".ch");if(!c)return;
@@ -761,7 +796,7 @@ function prof(){
   $("#v").innerHTML=`<button class="back" id="bk">${ic("back",18)}Members</button>
   <div class="hero"><span class="av big" id="chp" role="button" tabindex="0" title="Change photo" aria-label="Change photo">${ini(m)}${pimg(m)}<i>${ic("cam",11)}</i></span>
   <div class="hn"><h2>${esc(full(m))}</h2><p>${rbadge(m.role,16)}${esc(m.role||"No Role Assigned")}${m.group?" · Group "+esc(m.group):""}</p>${m.status?`<span class="st" title="${esc(SD[m.status]||"")}">${esc(sl(m.status))}</span>`:""}${m.confirmation?`<span class="tag ${m.confirmation==="Confirmed"?"ok":"no"}">${m.confirmation==="Confirmed"?ic("check",14):""}${esc(m.confirmation)}</span>`:""}</div>
-  <div class="acts"><button id="pp">${ic("print",18)}Print Profile</button><button class="pri" id="ed">${ic("edit",18)}Edit</button></div></div>
+  <div class="acts">${isLeader()?"":`<button id="pp">${ic("print",18)}Print Profile</button>`}<button class="pri" id="ed">${ic("edit",18)}Edit</button></div></div>
   <div class="strip">${cell(m.birthday?age(m.birthday):"—","Age","cake","y")}${cell(span(m.start,m.end)||"—","In Service","clock","g")}${cell(m.group||"—","Group","users","p")}</div>
   <div class="box" style="margin-bottom:.75rem"><h3><span class="ic y">${ic("medal",16)}</span>Awards and Recognition</h3><div class="aw">${awards}</div></div>
   <div class="cols">
@@ -773,9 +808,10 @@ function prof(){
   </div>`;
   $("#bk").onclick=()=>history.back();
   $("#ed").onclick=()=>openForm(m.id);
-  $("#pp").onclick=()=>printProfile(m);
+  if($("#pp"))$("#pp").onclick=()=>printProfile(m);
   $("#chp").onclick=()=>changePhoto(m.id);$("#chp").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();changePhoto(m.id)}};
   if(okImg(m.photoThumb))fullPhoto(m).then(u=>{const el=document.querySelector("#v .av.big img.pf");if(okImg(u)&&el&&pid===m.id)el.src=u});
+  if(isLeader())return;
   $("#v").insertAdjacentHTML("beforeend",`<div class="box" style="margin-top:.75rem"><h3><span class="ic p">${ic("clock",16)}</span>History</h3><div id="phl"></div><div id="php"></div></div>`);
   const ph=()=>{const l=hist.filter(h=>h.refId===m.id);$("#php").innerHTML=pager("p",l.length);$("#phl").innerHTML=slice("p",l).map(hrow).join("")||'<p class="none">No changes recorded yet.</p>'};
   ph();$("#php").onclick=e=>{const b=e.target.closest("[data-p]");if(b&&!b.disabled){pg.p=+b.dataset.p;ph()}};
@@ -783,20 +819,22 @@ function prof(){
 
 function openForm(id){
   const m=members.find(x=>x.id===id)||{};
+  /* A group leader sees and saves only the fields they are allowed to change. */
+  const FF=isLeader()?F.filter(f=>LEADER_EDIT.has(f[0])):F;
   const field=([k,l,t])=>{
     let inp;
-    if(Array.isArray(t)){const o=m[k]&&!t.includes(m[k])?[...t,m[k]]:t,lb=k==="status"?sl:x=>x;
+    if(Array.isArray(t)){const tl=isLeader()&&k==="status"?t.filter(x=>x!==REMOVED):t,o=m[k]&&!tl.includes(m[k])?[...tl,m[k]]:tl,lb=k==="status"?sl:x=>x;
       inp=`<select name="${k}"><option value="">Not Set</option>${o.map(x=>`<option value="${esc(x)}"${m[k]===x?" selected":""}>${esc(lb(x))}</option>`).join("")}</select>`
         +(k==="status"?`<small class="hint" id="sth">${esc(SD[m.status]||"")}</small>`:"")}
     else if(PH.includes(k))inp=`<input name="${k}" type="tel" inputmode="numeric" maxlength="11" pattern="09[0-9]{9}" placeholder="09XXXXXXXXX" title="11 digits starting with 09, like 09171234567" value="${esc(m[k])}">`;
     else inp=`<input name="${k}" type="${t==="date"?"date":"text"}" value="${esc(m[k])}"${k==="lastName"||k==="firstName"?" required":""}>`;
     return (SEC[k]?`<div class="sh">${SEC[k]}</div>`:"")+`<label class="${t==="w"?"w":""}">${l}${inp}</label>`};
   $("#dlg").innerHTML=`<form id="mf"><div class="dh"><h2>${id?"Edit Member":"New Member"}</h2></div>
-  <div class="bd"><div class="phr"><span class="av" id="fpv"></span><div><b>Photo</b><small class="hint" id="fph"></small><button type="button" id="fpb">${ic("cam",16)}<span id="fpt">Add Photo</span></button></div></div><div class="grid">${F.map(field).join("")}</div></div>
-  <div class="foot">${id?`<button type="button" class="del" id="dl">${ic("trash",18)}Delete</button>`:""}
+  <div class="bd">${isLeader()?'<p class="cps" style="margin-top:0">Group, role, service dates and awards can only be changed by the super admin.</p>':""}<div class="phr"><span class="av" id="fpv"></span><div><b>Photo</b><small class="hint" id="fph"></small><button type="button" id="fpb">${ic("cam",16)}<span id="fpt">Add Photo</span></button></div></div><div class="grid">${FF.map(field).join("")}</div></div>
+  <div class="foot">${id&&!isLeader()?`<button type="button" class="del" id="dl">${ic("trash",18)}Delete</button>`:""}
   <button type="button" id="cx">Cancel</button><button class="pri">Save Member</button></div></form>`;
   $("#mf").elements.status.onchange=e=>{$("#sth").textContent=SD[e.target.value]||""};
-  {const f=$("#mf").elements,hn=document.createElement("small");hn.className="hint";f.role.parentNode.appendChild(hn);
+  if(!isLeader()){const f=$("#mf").elements,hn=document.createElement("small");hn.className="hint";f.role.parentNode.appendChild(hn);
    f.role.onchange=()=>{const x=/^Group (\d) Lead$/.exec(f.role.value);hn.textContent="";if(x){f.group.value=x[1];hn.textContent=`Group set to ${x[1]}: a ${f.role.value} must belong to that group.`}};
    f.group.onchange=()=>{const x=/^Group (\d) Lead$/.exec(f.role.value);hn.textContent="";if(x&&f.group.value!==x[1]){f.role.value="";hn.textContent=`Role removed: only a member of Group ${x[1]} can be its lead.`}}}
   PH.forEach(k=>{const i=$("#mf").elements[k];
@@ -811,7 +849,7 @@ function openForm(id){
   $("#fpb").onclick=async()=>{const r=await getPhoto(!!(pend.thumb||(m.photoThumb&&!pend.removed)));if(!r)return;
     pend=r==="remove"?(m.photoThumb?{removed:true}:{}):{thumb:r.thumb,full:r.full};showP()};
   $("#cx").onclick=()=>$("#dlg").close();
-  if(id)$("#dl").onclick=async()=>{
+  if(id&&!isLeader())$("#dl").onclick=async()=>{
     const sub=[m.role,m.group&&"Group "+m.group,m.status&&sl(m.status)].filter(Boolean).join(" · ")||"Member record";
     const ok=await ask({icon:"trash",danger:1,title:`Delete ${esc(full(m))}?`,ok:"Delete Member",
       body:`<div class="cfn"><span class="av">${ini(m)}${pimg(m)}</span><span><b>${esc(full(m))}</b><br><small>${esc(sub)}</small></span></div>
@@ -823,7 +861,7 @@ function openForm(id){
     try{const b=writeBatch(db);b.delete(doc(db,"members",id));b.delete(doc(db,"photos",id));logH(b,"Deleted","member",id,full(m),diff(m,{},["status","role","group"]));await withTimeout(b.commit(),20000);busyEnd();$("#dlg").close();toast("Member deleted.");if(view==="profile")go("members")}
     catch(x){busyEnd();console.error("Member delete failed:",x.code,x.message);showErr(errInfo(x,"delete this member"))}};
   $("#mf").onsubmit=async e=>{e.preventDefault();
-    const d={};F.forEach(([k])=>d[k]=e.target.elements[k].value.trim());
+    const d={};FF.forEach(([k])=>d[k]=e.target.elements[k].value.trim());
     d.photoThumb=pend.thumb?pend.thumb:pend.removed?"":(m.photoThumb||"");
     const lm=/^Group (\d) Lead$/.exec(d.role);let note="";
     if(lm&&id&&m.role===d.role&&m.group!==d.group){d.role="";note=`The ${m.role} role was removed because the member moved to ${d.group?"Group "+d.group:"no group"}.`}
@@ -836,7 +874,7 @@ function openForm(id){
     busy(id?"Saving changes…":"Adding member…");
     try{const b=writeBatch(db);
       prev.forEach(o=>{b.update(doc(db,"members",o.id),{role:""});logH(b,"Role removed","member",o.id,full(o),[{f:"Role",from:o.role,to:""}])});
-      const ref=id?doc(db,"members",id):doc(collection(db,"members")),ch=id?diff(m,d,F.map(f=>f[0])):[];
+      const ref=id?doc(db,"members",id):doc(collection(db,"members")),ch=id?diff(m,d,FF.map(f=>f[0])):[];
       /* merge keeps any extra fields on the record that this form does not list */
       b.set(ref,d,{merge:true});
       if(!id||ch.length)logH(b,id?"Edited":"Added","member",ref.id,[d.firstName,d.lastName].join(" "),ch);
@@ -1524,4 +1562,4 @@ function exportCsv(a){
 
 /* ---------- Finance tab (see finance.js) ---------- */
 const FIN=initFinance({db,auth,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,hrow,pager,slice,pgClick,pg,fmtS,fmtL,today,phead,printDoc,redraw:()=>fill(),isActive:()=>view==="fin"});
-
+const ADM=initAdmins({db,auth,cfg,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,GROUPS,GTIME,isActive:()=>view==="adm"});
