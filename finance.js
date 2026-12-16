@@ -42,7 +42,7 @@ const norm=x=>({...x,
 const byNewest=(a,b)=>b.date.localeCompare(a.date)||ms(b.createdAt)-ms(a.createdAt);
 
 export function initFinance(X){
-  const{db,auth,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,hrow,pager,slice,pgClick,pg,fmtS,fmtL,today,phead,printDoc,redraw,isActive}=X;
+  const{db,auth,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,hrow,pager,slice,pgClick,pg,fmtS,fmtL,today,phead,printDoc,redraw,isActive,lv,canVoid,canHist}=X;
   let all=[],err=false,loaded=false;
   const now=new Date();
   const fs={y:String(now.getFullYear()),m:"",cat:"expense",v:"ov"};   /* period, category-chart toggle, sub-tab */
@@ -73,8 +73,9 @@ export function initFinance(X){
     <div class="acts"><button id="fex" class="ib" aria-label="Reports and export">${ic("expo",18)}<span>Reports</span></button><button id="fadd" class="pri addb" aria-label="Add transaction">${ic("plus",18)}<span>Add Transaction</span></button></div></div>
     <div class="fper"><label>Year<select id="fy"></select></label><label>Month<select id="fm"></select></label></div>
     <div class="chs fseg" id="fsg" role="tablist" aria-label="Finance sections"></div><div id="fbody"></div>`;
-    $("#fadd").onclick=()=>openForm(null);
-    $("#fex").onclick=openExport;
+    /* Officers: View only hides every button that changes data. Reports and CSV need the "void and export" permission. */
+    if(lv()<2)$("#fadd").remove();else $("#fadd").onclick=()=>openForm(null);
+    if(!canVoid())$("#fex").remove();else $("#fex").onclick=openExport;
     $("#fy").onchange=e=>{fs.y=e.target.value;if(fs.y==="all")fs.m="";pg.f=1;draw()};
     $("#fm").onchange=e=>{fs.m=e.target.value;pg.f=1;draw()};
     $("#fsg").onclick=e=>{const b=e.target.closest("[data-sv]");if(b){fs.v=b.dataset.sv;pg.f=1;draw()}};
@@ -83,7 +84,7 @@ export function initFinance(X){
       const c=e.target.closest("[data-fc]");if(c){fs.cat=c.dataset.fc;draw();return}
       const t=e.target.closest("[data-ft]");if(t){fl.t=t.dataset.ft;pg.f=1;draw();return}
       if(e.target.closest("#fall")){fs.v="lg";pg.f=1;draw();return}
-      if(e.target.closest("#fnew")){openForm(null)}
+      if(e.target.closest("#fnew")&&lv()>=2){openForm(null)}
     };
     $("#fbody").addEventListener("input",e=>{if(e.target.id==="fq"){fl.q=e.target.value;pg.f=1;drawLedger()}});
   }
@@ -158,18 +159,20 @@ export function initFinance(X){
   /* ---------- Transaction details + audit trail ---------- */
   function openTx(id){
     const t=all.find(x=>x.id===id);if(!t)return;
+    const ED=lv()>=2,VD=ED&&canVoid();
     const f=(l,x,i)=>`<div class="f"><small>${i?`<span class="ri">${ic(i,14)}</span>`:""}${l}</small>${x?esc(x):'<span class="na">Not Provided</span>'}</div>`;
     $("#dlg").innerHTML=`<div class="fm"><div class="dh"><h2>${esc(t.description||"Transaction")}</h2><small class="hint">${t.type==="income"?"Income":"Expense"}${t.isVoid?" · VOID":""}</small></div>
     <div class="bd"><div class="fbig ${t.type}${t.isVoid?" vd":""}">${signed(t)}</div>${t.isVoid?`<p class="nt2" role="status"><b>Voided.</b> ${esc(t.voidReason||"No reason recorded")}${t.voidedBy?`<br><small>by ${esc(t.voidedBy)}</small>`:""}<br><small>This entry is not counted in any total.</small></p>`:""}
     ${f("Date",fmtL(t.date),"cal")}${f("Category",t.category,"note")}${f(t.type==="income"?"Received from":"Paid to",t.payee,"user")}${f("Receipt / Reference no.",t.ref,"doc")}${f("Recorded by",t.createdBy,"shield")}
     <div class="sh2" style="margin-top:.9rem">Audit Trail</div><div id="fau"><p class="cps">Loading…</p></div></div>
-    <div class="foot">${t.isVoid?`<button type="button" class="lft" id="frs">Restore Entry</button>`:`<button type="button" class="del" id="fvd">${ic("trash",18)}Void</button>`}<button type="button" id="cx">Close</button>${t.isVoid?"":`<button type="button" class="pri" id="fed">${ic("edit",18)}Edit</button>`}</div></div>`;
+    <div class="foot">${!VD?"":t.isVoid?`<button type="button" class="lft" id="frs">Restore Entry</button>`:`<button type="button" class="del" id="fvd">${ic("trash",18)}Void</button>`}<button type="button" id="cx">Close</button>${t.isVoid||!ED?"":`<button type="button" class="pri" id="fed">${ic("edit",18)}Edit</button>`}</div></div>`;
     $("#cx").onclick=()=>$("#dlg").close();
-    if(t.isVoid)$("#frs").onclick=()=>restoreTx(t);
-    else{$("#fed").onclick=()=>openForm(t.id);$("#fvd").onclick=()=>openVoid(t.id)}
+    if(t.isVoid){if($("#frs"))$("#frs").onclick=()=>restoreTx(t)}
+    else{if($("#fed"))$("#fed").onclick=()=>openForm(t.id);if($("#fvd"))$("#fvd").onclick=()=>openVoid(t.id)}
     if(!$("#dlg").open)$("#dlg").showModal();
     /* The full trail is read straight from the history log, so it is complete even for old entries. */
-    getDocs(query(collection(db,"history"),where("refId","==",id))).then(s=>{
+    if(!canHist()){const el=$("#fau");if(el)el.innerHTML='<p class="cps">The audit trail is only shown to accounts that can view History.</p>'}
+    else getDocs(query(collection(db,"history"),where("refId","==",id))).then(s=>{
       const el=$("#fau");if(!el||!$("#dlg").open)return;
       const l=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.at&&b.at.toMillis?b.at.toMillis():Infinity)-(a.at&&a.at.toMillis?a.at.toMillis():Infinity));
       el.innerHTML=l.length?l.map(hrow).join(""):'<p class="cps">No changes recorded.</p>'}).catch(()=>{const el=$("#fau");if(el)el.innerHTML='<p class="cps">The audit trail could not be loaded. It is also listed in the History tab.</p>'});

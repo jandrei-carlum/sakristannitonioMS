@@ -192,8 +192,16 @@ let unsub,members=[],view="dash",pid=null,othOpen=false,bdFull="",bdCount=0,show
 let acts=[],actErr=false,notified=false;
 let hist=[];
 /* Who is signed in: "super" (everything) or "leader" (only the members of one group). Read from admins/{uid} at sign-in. */
-let me={role:"super",group:"",name:""};
+let me={role:"super",group:"",name:"",perms:{}};
+let navMore=[];   /* tabs moved behind the "More" button on phones */
 const isLeader=()=>me.role==="leader";
+/* Access level for a feature: 0 none, 1 view, 2 view and edit. Super admins always have 2. Officers have what the super admin granted. */
+const lv=k=>me.role==="super"?2:me.role==="officer"?(+me.perms[k]||0):0;
+/* Yes/no permissions for officers: "hist", "dash", "delMembers", "bulk", "finVoid". Super admins always have them. */
+const fl=k=>me.role==="super"||(me.role==="officer"&&me.perms[k]===true);
+/* Which screens this account may open. The Firestore rules enforce the same limits. */
+const allowed=v=>v==="dash"?(fl("dash")&&lv("members")>=1):v==="members"||v==="profile"?(isLeader()||lv("members")>=1):v==="acts"?lv("acts")>=1:v==="fin"?lv("fin")>=1:v==="hist"?fl("hist"):v==="adm"?me.role==="super":false;
+const firstView=()=>["dash","members","acts","fin","hist","adm"].find(allowed)||"members";
 let mLoaded=false,animNext=false,animUntil=0;
 function runAnim(root){
   const els=root.querySelectorAll(".nu[data-to]"),t0=performance.now(),DUR=1300;
@@ -377,7 +385,7 @@ ERR["auth/wrong-password"]=ERR["auth/user-not-found"]=ERR["auth/invalid-credenti
 
 function showLogin(){
   /* Wipe everything held in memory so nothing is left behind after sign-out. */
-  members=[];acts=[];hist=[];mLoaded=false;photoCache.clear();sheetCache.clear();FIN.reset();ADM.reset();me={role:"super",group:"",name:""};actErr=false;notified=false;pid=null;view="dash";bdFull="";
+  members=[];acts=[];hist=[];mLoaded=false;photoCache.clear();sheetCache.clear();FIN.reset();ADM.reset();me={role:"super",group:"",name:"",perms:{}};actErr=false;notified=false;pid=null;view="dash";bdFull="";
   $("#pr").innerHTML="";closeAll();
   const msg=ss.get("moas_msg")||"";ss.del("moas_msg");
   $("#app").innerHTML=`<div class="top"><div class="in">${brand}</div></div>
@@ -423,17 +431,23 @@ async function showApp(){
   try{const s=await withTimeout(getDoc(doc(db,"admins",uid)),15000);p=s.exists()?s.data():null}
   catch(x){fail=x.code||x.message||"error"}
   if(!auth.currentUser||auth.currentUser.uid!==uid)return;
-  const leader=!!p&&p.role==="leader";
+  const leader=!!p&&p.role==="leader",officer=!!p&&p.role==="officer";
+  if(p&&p.role&&!["super","leader","officer"].includes(p.role))return noAccess(fail,p);
   if(fail||!p||p.active===false||(leader&&!GROUPS.includes(String(p.group||""))))return noAccess(fail,p);
-  me={role:leader?"leader":"super",group:leader?String(p.group):"",name:String(p.name||"")};
-  const nav=leader?`<button data-v="members">${ic("users")}My Group</button>`
-    :`<button data-v="dash">${ic("dash")}Dashboard</button><button data-v="members">${ic("users")}Members</button><button data-v="acts">${ic("cal")}Activities</button><button data-v="fin">${ic("wallet")}Finance</button><button data-v="hist">${ic("clock")}History</button><button data-v="adm">${ic("shield")}Admins</button>`;
+  me={role:leader?"leader":officer?"officer":"super",group:leader?String(p.group):"",name:String(p.name||""),perms:officer&&p.perms&&typeof p.perms==="object"?p.perms:{}};
+  if(officer&&!["dash","members","acts","fin","hist"].some(allowed))return noAccess(fail,p);
+  const NAV=[["dash","dash","Dashboard"],["members","users",leader?"My Group":"Members"],["acts","cal","Activities"],["fin","wallet","Finance"],["hist","clock","History"],["adm","shield","Admins"]];
+  /* On a phone the bottom bar holds at most 5 buttons. With more tabs, the first four stay and the rest move behind "More". */
+  const TABS=NAV.filter(n=>allowed(n[0])),many=TABS.length>5;
+  navMore=many?TABS.slice(4):[];
+  const nav=TABS.map((n,i)=>`<button data-v="${n[0]}"${many&&i>3?' class="ov"':""}>${ic(n[1])}${n[2]}</button>`).join("")
+    +(many?`<button class="mr" id="nmr" aria-haspopup="dialog" aria-label="More tabs">${ic("dots",20)}More</button>`:"");
   $("#app").innerHTML=`<div class="top"><div class="in">${brand}<button id="cp" aria-label="Change Password" title="Change Password">${ic("key",18)}<span>Password</span></button><button id="so" aria-label="Sign Out">${ic("out",18)}<span>Sign Out</span></button></div></div>
   <nav>${nav}</nav>
   <main id="v"></main>`;
   $("#so").onclick=()=>signOut(auth);
   $("#cp").onclick=openPw;
-  $("nav").onclick=e=>{const b=e.target.closest("button");if(b)go(b.dataset.v)};
+  $("nav").onclick=e=>{const b=e.target.closest("button");if(!b)return;if(b.id==="nmr")openMore();else go(b.dataset.v)};
   $("#v").onclick=e=>{if(view!=="dash")return;
     if(e.target.closest("#rpt")){openReport();return}
     if(e.target.closest("#oth")){othOpen=!othOpen;dash();return}
@@ -443,7 +457,7 @@ async function showApp(){
     const ab=e.target.closest("[data-aid]");if(ab){openAct(ab.dataset.aid);return}
     const g=e.target.closest("[data-grp]");if(g){go("members");st.g=g.dataset.grp;draw();return}
     const b=e.target.closest("[data-id]");if(b)go("profile",b.dataset.id)};
-  const noMembers=()=>{$("#v").innerHTML='<p class="none">This account does not have access to the member records.</p>'};
+  const noMembers=()=>{if(view==="members"||view==="profile"||view==="dash")$("#v").innerHTML='<p class="none">This account does not have access to the member records.</p>'};
   const onMembers=s=>{members=s.docs.map(d=>norm({id:d.id,...d.data()}));mLoaded=true;fill()};
   if(leader){
     /* A group leader only ever loads their own group. The Firestore rules refuse anything else. */
@@ -452,14 +466,17 @@ async function showApp(){
     go("members");
     return;
   }
-  const u1=onSnapshot(collection(db,"members"),onMembers,noMembers);
-  const u2=onSnapshot(collection(db,"activities"),s=>{actErr=false;acts=s.docs.map(d=>normA({id:d.id,...d.data()}));fill();notify()},
-    ()=>{actErr=true;acts=[];fill()});
+  /* Each account only subscribes to what it may read. Everything else stays untouched. */
+  const stops=[];
+  if(lv("members")>=1)stops.push(onSnapshot(collection(db,"members"),onMembers,noMembers));
+  if(lv("acts")>=1)stops.push(onSnapshot(collection(db,"activities"),s=>{actErr=false;acts=s.docs.map(d=>normA({id:d.id,...d.data()}));fill();notify()},
+    ()=>{actErr=true;acts=[];fill()}));
   /* History only redraws when you are looking at it, so the dashboard does not rebuild on every logged action. */
-  const u3=onSnapshot(query(collection(db,"history"),orderBy("at","desc"),limit(300)),s=>{hist=s.docs.map(d=>({id:d.id,...d.data()}));if(view==="hist"||view==="profile")fill()},()=>{});
-  const u4=FIN.start(),u5=ADM.start();
-  unsub=()=>{u1();u2();u3();u4();u5()};
-  go("dash");
+  if(fl("hist"))stops.push(onSnapshot(query(collection(db,"history"),orderBy("at","desc"),limit(300)),s=>{hist=s.docs.map(d=>({id:d.id,...d.data()}));if(view==="hist"||view==="profile")fill()},()=>{}));
+  if(lv("fin")>=1)stops.push(FIN.start());
+  if(me.role==="super")stops.push(ADM.start());
+  unsub=()=>stops.forEach(f=>f());
+  go(firstView());
 }
 
 /* ---------- Member photos (stored in Firestore: a small copy in the member record, a larger copy in "photos") ---------- */
@@ -597,11 +614,21 @@ function openPw(){
   $("#dlg").showModal();f.cur.focus();
 }
 
+const MORE_HINT={hist:"See who changed what",adm:"Add group leaders and officers",fin:"Funds ledger and reports",acts:"Events and attendance",members:"Member records",dash:"Ministry overview"};
+/* The "More" sheet: slides up from the bottom on a phone (the dialog is already a bottom sheet there). */
+function openMore(){
+  const cur=view==="profile"?"members":view;
+  $("#dlg").innerHTML=`<div class="fm"><div class="dh"><h2>More</h2></div><div class="bd"><div class="bl">${navMore.map(n=>`<button class="li${cur===n[0]?" cur":""}" data-mv="${n[0]}"><span class="av rd">${ic(n[1],20)}</span><span class="lt"><b>${n[2]}</b><small>${MORE_HINT[n[0]]||""}</small></span>${cur===n[0]?'<span class="pill y">Open</span>':ic("next",16)}</button>`).join("")}</div></div><div class="foot"><button type="button" class="pri" id="cx">Close</button></div></div>`;
+  $("#cx").onclick=()=>$("#dlg").close();
+  $("#dlg .bl").onclick=e=>{const b=e.target.closest("[data-mv]");if(!b)return;$("#dlg").close();go(b.dataset.mv)};
+  if(!$("#dlg").open)$("#dlg").showModal();
+}
 function go(v,id){
-  if(isLeader()&&v!=="members"&&v!=="profile"){v="members";id=null}
+  if(!allowed(v)){v=firstView();id=null}
   animUntil=0;if(v==="dash")animNext=true;
   view=v;pid=id||null;Object.assign(st,{q:"",g:"",s:"",r:"",sort:"name"});Object.assign(sa,{q:"",f:"all"});Object.assign(pg,{m:1,a:1,h:1,p:1,f:1});
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("on",b.dataset.v===(v==="profile"?"members":v)));
+  const mr=$("#nmr");if(mr)mr.classList.toggle("on",navMore.some(n=>n[0]===v));
   if(v==="members")shell();
   if(v==="acts")shellA();
   if(v==="hist")shellH();
@@ -699,7 +726,7 @@ function dash(){
   const rvAll=members.filter(m=>m.status==="Active"&&REVIEW.has(m.schoolLevel)).sort((a,b)=>SCHOOL.indexOf(b.schoolLevel)-SCHOOL.indexOf(a.schoolLevel)||nm(a).localeCompare(nm(b)));
   const rvRow=m=>`<button class="li" data-id="${m.id}"><span class="av rd">${pimg(m)||ic("school",20)}</span><span class="lt"><b>${esc(nm(m))}</b><small>${esc(m.schoolLevel)}${m.group?" · Group "+esc(m.group):""}</small></span></button>`;
   const sch=(rvAll.length?`<p class="cps" style="margin:0 0 .3rem">${rvAll.length} active member${rvAll.length>1?"s are":" is"} at a final school level and may be leaving soon.</p><div class="bl">${rvAll.slice(0,5).map(rvRow).join("")}</div>${rvAll.length>5?`<p class="cps">…and ${rvAll.length-5} more.</p>`:""}`:`<p class="none">No one is at a final school level.</p>`)
-    +`<button class="more" id="roll">${ic("school",16)} Open School Year Rollover</button>`;
+    +(lv("members")>=2&&fl("bulk")?`<button class="more" id="roll">${ic("school",16)} Open School Year Rollover</button>`:"");
   const schTail=rvAll.length?`<span class="pill y">${rvAll.length}</span>`:"";
   const openA=acts.filter(a=>a.status==="Scheduled"&&a.date).sort(ASC),lateA=openA.filter(late),nextA=openA.filter(a=>!late(a));
   const arow=a=>{const k=dd(a.date);return `<button class="li" data-aid="${a.id}">${dblk(a.date)}<span class="lt"><b>${esc(a.title)}</b><small>${asub(a)}</small></span><span class="pill ${k<0?"r":k<=NOTIFY_DAYS?"y":"n"}">${k<0?"Needs Update":whenA(k)}</span></button>`};
@@ -709,12 +736,12 @@ function dash(){
       +`<button class="more" id="gA">${ic("expand",16)} Open Activities</button>`;
   const atail=lateA.length?`<span class="pill r" title="Past activities that need an update">${lateA.length}</span>`:nextA.length?`<span class="pill n" title="Upcoming activities">${nextA.length}</span>`:"";
 
-  $("#v").innerHTML=`<div class="ph2 dsh"><div class="ptl"><span class="eb">Ministry Overview</span><h2>Dashboard</h2><p>Membership, activities, birthdays, and records at a glance.</p></div><div class="pmeta">${now.toLocaleDateString("en",{weekday:"long",month:"long",day:"numeric"})}<span class="chip"><i></i>${S.n}</span><button class="gh" id="rpt" title="Create a ministry report for the parish priest" aria-label="Create ministry report">${ic("doc",15)}Report</button></div></div>
+  $("#v").innerHTML=`<div class="ph2 dsh"><div class="ptl"><span class="eb">Ministry Overview</span><h2>Dashboard</h2><p>Membership, activities, birthdays, and records at a glance.</p></div><div class="pmeta">${now.toLocaleDateString("en",{weekday:"long",month:"long",day:"numeric"})}<span class="chip"><i></i>${S.n}</span>${lv("acts")>=1?`<button class="gh" id="rpt" title="Create a ministry report for the parish priest" aria-label="Create ministry report">${ic("doc",15)}Report</button>`:""}</div></div>
   ${wel}${bnr}
   <div class="stats">${stat(cu(members.length),"Total Members","users","p")}${stat(cu(A),"Active","check","g")}${stat(cu(I),"Inactive","pause","y")}${othT}</div>
   ${othp}
   <div class="cols">
-  ${box("Upcoming Activities","cal","g",ah,"",atail)}
+  ${lv("acts")>=1?box("Upcoming Activities","cal","g",ah,"",atail):""}
   ${box("Members per Group","users","p",grp)}
   ${box("Birthdays in the Next 2 Weeks","cake","y",bdh,soon.length?"bdbox bdy":"",bdc)}
   ${box("Award Watch","medal","y",awh,"",awTail)}
@@ -734,11 +761,15 @@ function openBirthdays(){
 
 function shell(){
   const L=isLeader();
-  $("#v").innerHTML=`<div class="ph2"><div class="ptl"><span class="eb">${L?"Group "+esc(me.group)+(GTIME[me.group]?" · "+GTIME[me.group]:""):"Member Directory"}</span><h2>${L?"My Group":"Members"}</h2><p>${L?"View and update the members of your group.":"Search, filter, and manage every member record."}</p><span class="chip" id="cnt" style="margin-top:.45rem"></span> <button class="gh imp" id="imp" title="Import members from a CSV file (rarely needed)">${ic("impo",14)}Import from file</button> <button class="gh imp" id="rlm" title="Advance everyone's school level for the new school year">${ic("school",14)}School year rollover</button></div>
+  $("#v").innerHTML=`<div class="ph2"><div class="ptl"><span class="eb">${L?"Group "+esc(me.group)+(GTIME[me.group]?" · "+GTIME[me.group]:""):"Member Directory"}</span><h2>${L?"My Group":"Members"}</h2><p>${L?"View and update the members of your group.":lv("members")>=2?"Search, filter, and manage every member record.":"Search and view every member record."}</p><span class="chip" id="cnt" style="margin-top:.45rem"></span> <button class="gh imp" id="imp" title="Import members from a CSV file (rarely needed)">${ic("impo",14)}Import from file</button> <button class="gh imp" id="rlm" title="Advance everyone's school level for the new school year">${ic("school",14)}School year rollover</button></div>
   <div class="acts"><button id="ex" class="ib" aria-label="Export">${ic("expo",18)}<span>Export</span></button><button id="add" class="pri addb" aria-label="Add Member">${ic("plus",18)}<span>Add Member</span></button></div></div>
   <div class="tools"><div class="srch">${ic("search",18)}<input id="q" type="search" placeholder="Search by name"></div><button id="ft">${ic("filter",18)}Filters<em id="fb" hidden></em></button></div>
   <div class="fc" id="fc"></div><div id="list"></div><div id="pgm"></div>`;
-  if(L)["#imp","#rlm","#ex","#add"].forEach(x=>$(x)&&$(x).remove());
+  /* Leaders and officers only get the buttons they were granted. */
+  const ME=lv("members")>=2,BK=fl("bulk");
+  if(!ME)$("#add").remove();
+  if(!(ME&&BK)){$("#imp").remove();$("#rlm").remove()}
+  if(!BK)$("#ex").remove();
   $("#q").oninput=e=>{st.q=e.target.value;pg.m=1;draw()};
   $("#ft").onclick=openFilters;
   $("#fc").onclick=e=>{const b=e.target.closest("[data-x]");if(b){st[b.dataset.x]=b.dataset.x==="sort"?"name":"";pg.m=1;draw()}};
@@ -796,7 +827,7 @@ function prof(){
   $("#v").innerHTML=`<button class="back" id="bk">${ic("back",18)}Members</button>
   <div class="hero"><span class="av big" id="chp" role="button" tabindex="0" title="Change photo" aria-label="Change photo">${ini(m)}${pimg(m)}<i>${ic("cam",11)}</i></span>
   <div class="hn"><h2>${esc(full(m))}</h2><p>${rbadge(m.role,16)}${esc(m.role||"No Role Assigned")}${m.group?" · Group "+esc(m.group):""}</p>${m.status?`<span class="st" title="${esc(SD[m.status]||"")}">${esc(sl(m.status))}</span>`:""}${m.confirmation?`<span class="tag ${m.confirmation==="Confirmed"?"ok":"no"}">${m.confirmation==="Confirmed"?ic("check",14):""}${esc(m.confirmation)}</span>`:""}</div>
-  <div class="acts">${isLeader()?"":`<button id="pp">${ic("print",18)}Print Profile</button>`}<button class="pri" id="ed">${ic("edit",18)}Edit</button></div></div>
+  <div class="acts">${isLeader()?"":`<button id="pp">${ic("print",18)}Print Profile</button>`}${isLeader()||lv("members")>=2?`<button class="pri" id="ed">${ic("edit",18)}Edit</button>`:""}</div></div>
   <div class="strip">${cell(m.birthday?age(m.birthday):"—","Age","cake","y")}${cell(span(m.start,m.end)||"—","In Service","clock","g")}${cell(m.group||"—","Group","users","p")}</div>
   <div class="box" style="margin-bottom:.75rem"><h3><span class="ic y">${ic("medal",16)}</span>Awards and Recognition</h3><div class="aw">${awards}</div></div>
   <div class="cols">
@@ -807,11 +838,12 @@ function prof(){
   ${sec("Service","cross","p",f("Status",m.status?sl(m.status):"")+f("Role",m.role,0,m.role?ri(m.role):"")+f("Started",fmtL(m.start),0,"cal")+f("Ended",m.end?fmtL(m.end):m.start?"Ongoing":"",0,"cal"))}
   </div>`;
   $("#bk").onclick=()=>history.back();
-  $("#ed").onclick=()=>openForm(m.id);
+  if($("#ed"))$("#ed").onclick=()=>openForm(m.id);
   if($("#pp"))$("#pp").onclick=()=>printProfile(m);
-  $("#chp").onclick=()=>changePhoto(m.id);$("#chp").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();changePhoto(m.id)}};
+  if(isLeader()||lv("members")>=2){$("#chp").onclick=()=>changePhoto(m.id);$("#chp").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();changePhoto(m.id)}}}
+  else{const c=$("#chp");c.removeAttribute("role");c.removeAttribute("tabindex");c.removeAttribute("title");c.setAttribute("aria-label","Member photo");c.style.cursor="default";const i=c.querySelector("i");if(i)i.remove()}
   if(okImg(m.photoThumb))fullPhoto(m).then(u=>{const el=document.querySelector("#v .av.big img.pf");if(okImg(u)&&el&&pid===m.id)el.src=u});
-  if(isLeader())return;
+  if(!fl("hist"))return;
   $("#v").insertAdjacentHTML("beforeend",`<div class="box" style="margin-top:.75rem"><h3><span class="ic p">${ic("clock",16)}</span>History</h3><div id="phl"></div><div id="php"></div></div>`);
   const ph=()=>{const l=hist.filter(h=>h.refId===m.id);$("#php").innerHTML=pager("p",l.length);$("#phl").innerHTML=slice("p",l).map(hrow).join("")||'<p class="none">No changes recorded yet.</p>'};
   ph();$("#php").onclick=e=>{const b=e.target.closest("[data-p]");if(b&&!b.disabled){pg.p=+b.dataset.p;ph()}};
@@ -831,7 +863,7 @@ function openForm(id){
     return (SEC[k]?`<div class="sh">${SEC[k]}</div>`:"")+`<label class="${t==="w"?"w":""}">${l}${inp}</label>`};
   $("#dlg").innerHTML=`<form id="mf"><div class="dh"><h2>${id?"Edit Member":"New Member"}</h2></div>
   <div class="bd">${isLeader()?'<p class="cps" style="margin-top:0">Group, role, service dates and awards can only be changed by the super admin.</p>':""}<div class="phr"><span class="av" id="fpv"></span><div><b>Photo</b><small class="hint" id="fph"></small><button type="button" id="fpb">${ic("cam",16)}<span id="fpt">Add Photo</span></button></div></div><div class="grid">${FF.map(field).join("")}</div></div>
-  <div class="foot">${id&&!isLeader()?`<button type="button" class="del" id="dl">${ic("trash",18)}Delete</button>`:""}
+  <div class="foot">${id&&lv("members")>=2&&fl("delMembers")?`<button type="button" class="del" id="dl">${ic("trash",18)}Delete</button>`:""}
   <button type="button" id="cx">Cancel</button><button class="pri">Save Member</button></div></form>`;
   $("#mf").elements.status.onchange=e=>{$("#sth").textContent=SD[e.target.value]||""};
   if(!isLeader()){const f=$("#mf").elements,hn=document.createElement("small");hn.className="hint";f.role.parentNode.appendChild(hn);
@@ -849,7 +881,7 @@ function openForm(id){
   $("#fpb").onclick=async()=>{const r=await getPhoto(!!(pend.thumb||(m.photoThumb&&!pend.removed)));if(!r)return;
     pend=r==="remove"?(m.photoThumb?{removed:true}:{}):{thumb:r.thumb,full:r.full};showP()};
   $("#cx").onclick=()=>$("#dlg").close();
-  if(id&&!isLeader())$("#dl").onclick=async()=>{
+  if(id&&$("#dl"))$("#dl").onclick=async()=>{
     const sub=[m.role,m.group&&"Group "+m.group,m.status&&sl(m.status)].filter(Boolean).join(" · ")||"Member record";
     const ok=await ask({icon:"trash",danger:1,title:`Delete ${esc(full(m))}?`,ok:"Delete Member",
       body:`<div class="cfn"><span class="av">${ini(m)}${pimg(m)}</span><span><b>${esc(full(m))}</b><br><small>${esc(sub)}</small></span></div>
@@ -908,7 +940,7 @@ function shellA(){
   <div class="chs" id="afc" style="margin-bottom:.7rem"></div><div id="alist"></div><div id="pga"></div>`;
   $("#aq").oninput=e=>{sa.q=e.target.value;pg.a=1;drawActs()};
   $("#afc").onclick=e=>{const b=e.target.closest("[data-f]");if(b){sa.f=b.dataset.f;pg.a=1;drawActs()}};
-  $("#addA").onclick=()=>openActForm(null);
+  if(lv("acts")>=2)$("#addA").onclick=()=>openActForm(null);else $("#addA").remove();
   $("#pga").onclick=pgClick("a",drawActs);
   $("#exA").onclick=openActExport;
   $("#alist").onclick=e=>{const c=e.target.closest("[data-aid]");if(c)openAct(c.dataset.aid)};
@@ -1043,21 +1075,22 @@ function openAct(id){
   const k=a.date?dd(a.date):0;
   const res=a.status==="Done"?f("Remarks / Outcome",a.remarks,"note")+(a.attendees?f("Attendees",a.attendees,"users"):""):a.status==="Not Done"?f("Reason Not Done",a.reason,"alert"):"";
   const fin=a.status!=="Scheduled";
-  const sh=a.sheets||[],room=MAX_SHEETS-sh.length;
+  const AE=lv("acts")>=2,sh=a.sheets||[],room=AE?MAX_SHEETS-sh.length:0;
   const shHtml=`<div class="sh2" style="margin-top:.9rem">Attendance Sheet Photos (${sh.length}/${MAX_SHEETS})</div>
-  ${sh.length?`<div class="shg" id="shgrid">${sh.map((s,i)=>`<div class="sht"><button type="button" class="shv" data-sv="${i}" aria-label="View attendance photo ${i+1}"><img src="${s.thumb}" alt="Attendance sheet photo ${i+1}"></button><button type="button" class="shx" data-sx="${esc(s.id)}" aria-label="Remove attendance photo ${i+1}">${ic("x",14)}</button></div>`).join("")}</div>`:`<p class="none">No attendance sheet photo uploaded yet.</p>`}
-  ${room>0?`<div class="shb"><button type="button" id="shcam">${ic("cam",16)}Take Photo</button><button type="button" id="shpick">${ic("img",16)}Choose Photo${room>1?"s":""}</button></div><p class="cps">You can add ${room} more photo${room>1?"s":""}. Photos are resized automatically.</p>`:`<p class="cps">The maximum of ${MAX_SHEETS} photos is reached. Remove one to add another.</p>`}`;
+  ${sh.length?`<div class="shg" id="shgrid">${sh.map((s,i)=>`<div class="sht"><button type="button" class="shv" data-sv="${i}" aria-label="View attendance photo ${i+1}"><img src="${s.thumb}" alt="Attendance sheet photo ${i+1}"></button>${AE?`<button type="button" class="shx" data-sx="${esc(s.id)}" aria-label="Remove attendance photo ${i+1}">${ic("x",14)}</button>`:""}</div>`).join("")}</div>`:`<p class="none">No attendance sheet photo uploaded yet.</p>`}
+  ${room>0?`<div class="shb"><button type="button" id="shcam">${ic("cam",16)}Take Photo</button><button type="button" id="shpick">${ic("img",16)}Choose Photo${room>1?"s":""}</button></div><p class="cps">You can add ${room} more photo${room>1?"s":""}. Photos are resized automatically.</p>`:AE?`<p class="cps">The maximum of ${MAX_SHEETS} photos is reached. Remove one to add another.</p>`:""}`;
   $("#dlg").innerHTML=`<div class="fm"><div class="dh"><h2>${esc(a.title)}</h2><small class="hint">${esc(a.type||"Activity")}</small></div>
   <div class="bd"><div style="margin-bottom:.4rem">${apill(a)}${a.status==="Scheduled"&&a.date?`<span class="st" style="margin-left:.5rem">${late(a)?"Past due: "+whenA(k):whenA(k)}</span>`:""}</div>
   ${f("Date",fmtL(a.date),"cal")}${f("Time",fmtT(a.time),"clock")}${f("Venue",a.venue,"pin")}${f("Description / Notes",a.description,"note")}${res}${shHtml}</div>
-  <div class="foot"><button type="button" class="lft" id="ae">${ic("edit",18)}Edit</button><button type="button" id="ac">Close</button>${fin?`<button type="button" id="ar">Reopen</button>`:`<button type="button" id="an">Mark Not Done</button><button type="button" class="pri" id="ad">Mark Done</button>`}</div></div>`;
+  <div class="foot">${AE?`<button type="button" class="lft" id="ae">${ic("edit",18)}Edit</button>`:""}<button type="button" id="ac">Close</button>${!AE?"":fin?`<button type="button" id="ar">Reopen</button>`:`<button type="button" id="an">Mark Not Done</button><button type="button" class="pri" id="ad">Mark Done</button>`}</div></div>`;
   $("#ac").onclick=()=>$("#dlg").close();
-  $("#ae").onclick=()=>openActForm(id);
+  if($("#ae"))$("#ae").onclick=()=>openActForm(id);
   if($("#shcam")){$("#shcam").onclick=()=>addSheets(id,true);$("#shpick").onclick=()=>addSheets(id,false)}
   if($("#shgrid"))$("#shgrid").onclick=e=>{
-    const x=e.target.closest("[data-sx]");if(x){delSheet(id,x.dataset.sx);return}
+    const x=e.target.closest("[data-sx]");if(x&&AE){delSheet(id,x.dataset.sx);return}
     const v=e.target.closest("[data-sv]");if(v)viewSheet(id,+v.dataset.sv)};
-  if(fin)$("#ar").onclick=async()=>{
+  if(!AE){}
+  else if(fin)$("#ar").onclick=async()=>{
     const ok=await ask({icon:"alert",title:"Reopen This Activity?",ok:"Reopen",body:`<p><b>${esc(a.title)}</b> will go back to Scheduled and its ${a.status==="Done"?"remarks":"reason"} will be cleared.</p>`});
     if(ok)saveAct(id,{status:"Scheduled",reason:"",remarks:"",attendees:""},"Activity reopened.")};
   else{$("#ad").onclick=()=>openMark(id,"Done");$("#an").onclick=()=>openMark(id,"Not Done")}
@@ -1561,5 +1594,5 @@ function exportCsv(a){
 }
 
 /* ---------- Finance tab (see finance.js) ---------- */
-const FIN=initFinance({db,auth,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,hrow,pager,slice,pgClick,pg,fmtS,fmtL,today,phead,printDoc,redraw:()=>fill(),isActive:()=>view==="fin"});
+const FIN=initFinance({db,auth,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,hrow,pager,slice,pgClick,pg,fmtS,fmtL,today,phead,printDoc,redraw:()=>fill(),isActive:()=>view==="fin",lv:()=>lv("fin"),canVoid:()=>fl("finVoid"),canHist:()=>fl("hist")});
 const ADM=initAdmins({db,auth,cfg,$,ic,esc,busy,busyEnd,toast,ask,showErr,errInfo,reauth,withTimeout,logH,GROUPS,GTIME,isActive:()=>view==="adm"});
